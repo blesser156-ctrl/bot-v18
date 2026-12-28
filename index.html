@@ -1,0 +1,872 @@
+
+"use strict";
+
+const categoryNames = [
+  "Forex", "Yen (JPY)", "Gold", "Silver",
+  "Crash", "Boom", "Volatility", "Other"
+];
+
+let socket = null;
+let markets = [];
+let selected = new Set();
+let enabled = new Set(categoryNames);
+let requestNumber = 100;
+let pendingRequest = null;
+let requestTimer = null;
+let pingTimer = null;
+let autoRefreshTimer = null;
+let lastCandles = [];
+let lastSignal = "WAIT";
+
+const $ = id => document.getElementById(id);
+
+function setStatus(message, state = "idle") {
+  $("status").textContent = message;
+  $("statusBadge").textContent =
+    state === "connected" ? "Live" :
+    state === "connecting" ? "Connecting" : "Offline";
+
+  $("statusDot").className =
+    "w-2.5 h-2.5 rounded-full " +
+    (state === "connected" ? "bg-[#42df91] dot-pulse" :
+     state === "connecting" ? "bg-goldBright dot-pulse" :
+     "bg-red-500");
+}
+
+function classify(m) {
+  const name = [
+    m.display_name || "",
+    m.market_display_name || "",
+    m.submarket_display_name || ""
+  ].join(" ").toLowerCase();
+
+  const symbol = (m.symbol || "").toLowerCase();
+
+  if (name.includes("crash") || symbol.includes("crash")) return "Crash";
+  if (name.includes("boom") || symbol.includes("boom")) return "Boom";
+
+  if (
+    name.includes("volatility") ||
+    name.includes("vol ") ||
+    /^r_\d/.test(symbol) ||
+    symbol.startsWith("1hz")
+  ) return "Volatility";
+
+  if (name.includes("gold") || symbol.includes("xau")) return "Gold";
+  if (name.includes("silver") || symbol.includes("xag")) return "Silver";
+
+  if (
+    name.includes("jpy") ||
+    name.includes("yen") ||
+    symbol.includes("jpy")
+  ) return "Yen (JPY)";
+
+  if (
+    name.includes("forex") ||
+    symbol.startsWith("frx") ||
+    /^[a-z]{6}$/.test(symbol)
+  ) return "Forex";
+
+  return "Other";
+}
+
+function buildCategories() {
+  const holder = $("categories");
+  holder.innerHTML = "";
+
+  categoryNames.forEach(name => {
+    const label = document.createElement("label");
+    label.className =
+      "flex items-center gap-2 bg-[#202020] border border-zinc-700 px-3 py-2 rounded-xl text-xs cursor-pointer";
+
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = enabled.has(name);
+    input.className = "w-4 h-4 accent-[#d4a52e]";
+
+    input.addEventListener("change", () => {
+      if (input.checked) enabled.add(name);
+      else enabled.delete(name);
+
+      renderInstruments();
+      renderSelected();
+    });
+
+    label.append(input, document.createTextNode(name));
+    holder.appendChild(label);
+  });
+}
+
+function selectAllCategories() {
+  enabled = new Set(categoryNames);
+  $("search").value = "";
+
+  // Show all categories and all discovered instruments.
+  selected = new Set(markets.map(m => m.symbol));
+
+  buildCategories();
+  renderInstruments();
+  renderSelected();
+  highlightQuickPick("all");
+}
+
+function clearCategories() {
+  enabled.clear();
+  buildCategories();
+  renderInstruments();
+  renderSelected();
+}
+
+function visibleMarkets() {
+  const query = $("search").value.trim().toLowerCase();
+
+  return markets.filter(m => {
+    const text =
+      ((m.display_name || "") + " " + m.symbol).toLowerCase();
+
+    return enabled.has(classify(m)) && text.includes(query);
+  });
+}
+
+function renderInstruments() {
+  const holder = $("instrumentList");
+  const list = visibleMarkets();
+
+  holder.innerHTML = "";
+
+  $("instrumentCount").textContent =
+    markets.length === 0
+      ? "Connect to load available instruments."
+      : `${list.length} instruments matching your choices`;
+
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "text-xs text-zinc-500 p-4 text-center";
+    empty.textContent = markets.length
+      ? "No matching instruments. Try another category or search."
+      : "No instruments loaded yet.";
+
+    holder.appendChild(empty);
+    return;
+  }
+
+  list.forEach(m => {
+    const row = document.createElement("label");
+    row.className =
+      "flex items-center gap-3 px-3 py-2.5 hover:bg-[#1b1b1b] cursor-pointer";
+
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = selected.has(m.symbol);
+    check.className = "w-4 h-4 accent-[#d4a52e]";
+
+    check.addEventListener("change", () => {
+      if (check.checked) selected.add(m.symbol);
+      else selected.delete(m.symbol);
+
+      renderSelected();
+    });
+
+    const info = document.createElement("div");
+    info.className = "flex-1 min-w-0";
+
+    const title = document.createElement("div");
+    title.className = "text-xs font-medium truncate";
+    title.textContent = m.display_name || m.symbol;
+
+    const meta = document.createElement("div");
+    meta.className = "text-[10px] text-zinc-400";
+    meta.textContent = `${m.symbol} • ${classify(m)}`;
+
+    info.append(title, meta);
+    row.append(check, info);
+    holder.appendChild(row);
+  });
+}
+
+function selectVisible() {
+  visibleMarkets().forEach(m => selected.add(m.symbol));
+  renderInstruments();
+  renderSelected();
+}
+
+function clearVisible() {
+  visibleMarkets().forEach(m => selected.delete(m.symbol));
+  renderInstruments();
+  renderSelected();
+}
+
+function renderSelected() {
+  const list = markets.filter(m => selected.has(m.symbol));
+
+  $("selectedCount").textContent = `${list.length} selected`;
+
+  const holder = $("selectedList");
+  holder.innerHTML = "";
+
+  if (!list.length) {
+    const empty = document.createElement("span");
+    empty.className = "text-xs text-zinc-500 px-2 py-1";
+    empty.textContent = "None selected";
+    holder.appendChild(empty);
+  }
+
+  list.slice(0, 40).forEach(m => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className =
+      "text-[11px] px-2.5 py-1 rounded-full bg-[#222] border border-zinc-700 text-zinc-200";
+
+    chip.textContent = m.display_name || m.symbol;
+
+    chip.onclick = () => {
+      $("symbol").value = m.symbol;
+      onSymbolChange();
+      analyse();
+    };
+
+    holder.appendChild(chip);
+  });
+
+  if (list.length > 40) {
+    const more = document.createElement("span");
+    more.className = "text-xs text-zinc-400";
+    more.textContent = `+${list.length - 40} more`;
+    holder.appendChild(more);
+  }
+
+  const select = $("symbol");
+  const old = select.value;
+
+  select.innerHTML = "";
+
+  const first = document.createElement("option");
+  first.value = "";
+  first.textContent = "Select an instrument";
+  select.appendChild(first);
+
+  list.forEach(m => {
+    const option = document.createElement("option");
+    option.value = m.symbol;
+    option.textContent =
+      `${m.display_name || m.symbol} (${m.symbol})`;
+
+    select.appendChild(option);
+  });
+
+  select.value = list.some(m => m.symbol === old) ? old : "";
+
+  onSymbolChange();
+}
+
+function onSymbolChange() {
+  const symbol = $("symbol").value;
+  const market = markets.find(m => m.symbol === symbol);
+
+  $("activeMarketLabel").textContent = market
+    ? `${market.display_name || symbol} (${symbol})`
+    : "No instrument selected yet";
+
+  updateTicketPreview();
+}
+
+function updateTicketPreview() {
+  const symbol = $("symbol").value;
+  const stake = Number($("stake").value);
+  const account = $("account").value;
+  const direction = $("direction").value;
+  const duration = $("duration").value;
+
+  if (!symbol) {
+    $("ticketPreview").textContent =
+      "Ticket Preview: Select an instrument first.";
+    return;
+  }
+
+  let resolved = direction;
+
+  if (direction === "AUTO") {
+    resolved = lastSignal === "BUY" ? "CALL (BUY)" :
+      lastSignal === "SELL" ? "PUT (SELL)" :
+      "WAIT (No trade)";
+  } else if (direction === "CALL") {
+    resolved = "CALL (BUY)";
+  } else {
+    resolved = "PUT (SELL)";
+  }
+
+  $("ticketPreview").textContent =
+    `[${account} PREVIEW] ${symbol} | ${resolved} | ` +
+    `Stake: $${Number.isFinite(stake) ? stake.toFixed(2) : "0.00"} | ` +
+    `Duration: ${duration}`;
+}
+
+function highlightQuickPick(key) {
+  document.querySelectorAll(".qp-btn").forEach(button => {
+    const active = button.dataset.pick === key;
+
+    button.classList.toggle("border-goldBright", active);
+    button.classList.toggle("bg-[#2a2210]", active);
+  });
+}
+
+function findMarketByPattern(patterns) {
+  return markets.find(m => {
+    const symbol = (m.symbol || "").toLowerCase();
+    const name = (m.display_name || "").toLowerCase();
+
+    return patterns.some(p =>
+      symbol === p || name.includes(p)
+    );
+  });
+}
+
+function quickPick(key) {
+  highlightQuickPick(key);
+
+  if (!markets.length) {
+    setStatus("Connect to Deriv first.");
+    return;
+  }
+
+  let category = "";
+  let match = null;
+
+  switch (key) {
+    case "eurusd":
+      category = "Forex";
+      match = findMarketByPattern([
+        "frxeurusd", "eurusd", "eur/usd"
+      ]);
+      break;
+
+    case "usdjpy":
+      category = "Yen (JPY)";
+      match = findMarketByPattern([
+        "frxusdjpy", "usdjpy", "usd/jpy"
+      ]);
+      break;
+
+    case "gold":
+      category = "Gold";
+      match = findMarketByPattern(["xauusd", "xau", "gold"]);
+      break;
+
+    case "silver":
+      category = "Silver";
+      match = findMarketByPattern(["xagusd", "xag", "silver"]);
+      break;
+
+    case "volatility":
+      category = "Volatility";
+      match =
+        findMarketByPattern(["1hz100v"]) ||
+        findMarketByPattern(["r_100"]) ||
+        findMarketByPattern(["1hz10v"]) ||
+        findMarketByPattern(["r_10"]);
+      break;
+
+    case "boom":
+      category = "Boom";
+      match =
+        findMarketByPattern(["boom 1000"]) ||
+        findMarketByPattern(["boom1000"]) ||
+        findMarketByPattern(["boom 500"]) ||
+        findMarketByPattern(["boom500"]);
+      break;
+
+    case "crash":
+      category = "Crash";
+      match =
+        findMarketByPattern(["crash 1000"]) ||
+        findMarketByPattern(["crash1000"]) ||
+        findMarketByPattern(["crash 500"]) ||
+        findMarketByPattern(["crash500"]);
+      break;
+
+    case "all":
+      selectAllCategories();
+      return;
+  }
+
+  enabled = new Set([category]);
+  buildCategories();
+
+  selected.clear();
+
+  if (match) {
+    selected.add(match.symbol);
+    $("search").value = "";
+  } else {
+    $("search").value = "";
+    setStatus(
+      `No matching ${category} instrument returned by Deriv.`
+    );
+  }
+
+  renderInstruments();
+  renderSelected();
+
+  if (match) {
+    $("symbol").value = match.symbol;
+    onSymbolChange();
+    analyse();
+  }
+}
+
+function clearPendingRequest() {
+  pendingRequest = null;
+
+  if (requestTimer) {
+    clearTimeout(requestTimer);
+    requestTimer = null;
+  }
+}
+
+function startPing() {
+  stopPing();
+
+  pingTimer = setInterval(() => {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ ping: 1 }));
+    }
+  }, 25000);
+}
+
+function stopPing() {
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = null;
+
+  if ($("autoRefreshToggle")) {
+    $("autoRefreshToggle").checked = false;
+  }
+}
+
+function connectDeriv() {
+  const appid = $("appid").value.trim() || "1089";
+
+  if (!/^\d+$/.test(appid)) {
+    setStatus("Enter a valid numeric App ID.");
+    return;
+  }
+
+  try {
+    localStorage.setItem("blesser_gold_appid", appid);
+  } catch (e) {}
+
+  stopPing();
+  stopAutoRefresh();
+  clearPendingRequest();
+
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+  }
+
+  markets = [];
+  selected.clear();
+  renderInstruments();
+  renderSelected();
+
+  setStatus("Connecting to Deriv...", "connecting");
+
+  try {
+    socket = new WebSocket(
+      "wss://ws.derivws.com/websockets/v3?app_id=" +
+      encodeURIComponent(appid)
+    );
+  } catch (error) {
+    setStatus("Could not start WebSocket connection.");
+    return;
+  }
+
+  socket.onopen = () => {
+    startPing();
+    setStatus("Connected. Loading instruments...", "connected");
+
+    socket.send(JSON.stringify({
+      active_symbols: "brief",
+      product_type: "basic",
+      req_id: ++requestNumber
+    }));
+  };
+
+  socket.onmessage = event => {
+    let data;
+
+    try {
+      data = JSON.parse(event.data);
+    } catch (error) {
+      return;
+    }
+
+    if (data.msg_type === "ping") return;
+
+    if (data.error) {
+      if (data.req_id === pendingRequest) clearPendingRequest();
+
+      setStatus("Deriv: " + data.error.message, "connected");
+      $("reason").textContent = data.error.message;
+      return;
+    }
+
+    if (data.msg_type === "active_symbols") {
+      markets = data.active_symbols || [];
+
+      selected = new Set(
+        markets
+          .filter(m => enabled.has(classify(m)))
+          .map(m => m.symbol)
+      );
+
+      renderInstruments();
+      renderSelected();
+
+      setStatus(
+        `Loaded ${markets.length} available instruments.`,
+        "connected"
+      );
+      return;
+    }
+
+    if (
+      (data.msg_type === "history" ||
+       data.msg_type === "candles") &&
+      pendingRequest !== null
+    ) {
+      if (data.req_id !== pendingRequest) return;
+
+      clearPendingRequest();
+
+      const candles = data.candles;
+
+      if (!Array.isArray(candles) || candles.length < 55) {
+        setStatus("Not enough candle data. Try another timeframe.", "connected");
+        $("reason").textContent =
+          "Deriv returned insufficient candle history.";
+        return;
+      }
+
+      lastCandles = candles;
+      calculateSignal(candles);
+      drawChart(candles);
+
+      setStatus("Market analysis updated.", "connected");
+    }
+  };
+
+  socket.onerror = () => {
+    setStatus("Connection error. Check internet and App ID.");
+  };
+
+  socket.onclose = () => {
+    stopPing();
+    clearPendingRequest();
+    stopAutoRefresh();
+    setStatus("Disconnected from Deriv.");
+  };
+}
+
+function analyse() {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    setStatus("Connect to Deriv first.");
+    return;
+  }
+
+  if (pendingRequest !== null) {
+    setStatus("Previous analysis is still running.", "connected");
+    return;
+  }
+
+  const symbol = $("symbol").value;
+
+  if (!symbol || !selected.has(symbol)) {
+    setStatus("Select a displayed instrument first.", "connected");
+    return;
+  }
+
+  const id = ++requestNumber;
+  pendingRequest = id;
+
+  requestTimer = setTimeout(() => {
+    if (pendingRequest === id) {
+      clearPendingRequest();
+      setStatus("Request timed out. Try again.", "connected");
+      $("signal").textContent = "WAIT";
+    }
+  }, 15000);
+
+  $("signal").textContent = "ANALYSING...";
+  $("reason").textContent = "Requesting live candles from Deriv...";
+
+  socket.send(JSON.stringify({
+    ticks_history: symbol,
+    adjust_start_time: 1,
+    count: 150,
+    end: "latest",
+    granularity: Number($("timeframe").value),
+    style: "candles",
+    req_id: id
+  }));
+
+  setStatus(`Analysing ${symbol}...`, "connected");
+}
+
+function emaSeries(values, period) {
+  const k = 2 / (period + 1);
+  const result = [values[0]];
+
+  for (let i = 1; i < values.length; i++) {
+    result[i] = values[i] * k + result[i - 1] * (1 - k);
+  }
+
+  return result;
+}
+
+function calculateRSI(values) {
+  let gains = 0;
+  let losses = 0;
+
+  for (let i = values.length - 14; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+
+    if (change > 0) gains += change;
+    else losses -= change;
+  }
+
+  if (losses === 0) return gains === 0 ? 50 : 100;
+
+  return 100 - (100 / (1 + gains / losses));
+}
+
+function calculateSignal(candles) {
+  const closes = candles.map(c => Number(c.close));
+
+  if (
+    closes.length < 55 ||
+    closes.some(v => !Number.isFinite(v))
+  ) {
+    setStatus("Invalid candle data.", "connected");
+    return;
+  }
+
+  const ema20 = emaSeries(closes, 20);
+  const ema50 = emaSeries(closes, 50);
+
+  const fast = ema20.at(-1);
+  const slow = ema50.at(-1);
+  const rsi = calculateRSI(closes);
+
+  let buy = 50;
+
+  if (fast > slow) buy += 18;
+  if (fast < slow) buy -= 18;
+
+  if (rsi > 50 && rsi < 70) buy += 12;
+  if (rsi < 50 && rsi > 30) buy -= 12;
+
+  if (closes.at(-1) > closes.at(-2)) buy += 5;
+  if (closes.at(-1) < closes.at(-2)) buy -= 5;
+
+  buy = Math.max(5, Math.min(95, Math.round(buy)));
+  const sell = 100 - buy;
+
+  let signal = "WAIT";
+  let colour = "text-goldBright";
+
+  if (buy >= 65) {
+    signal = "BUY";
+    colour = "text-[#42df91]";
+  } else if (sell >= 65) {
+    signal = "SELL";
+    colour = "text-[#ff6565]";
+  }
+
+  lastSignal = signal;
+
+  $("signal").textContent = signal;
+  $("signal").className =
+    `text-3xl sm:text-4xl font-extrabold tracking-wide ${colour}`;
+
+  $("buy").textContent = buy + "%";
+  $("sell").textContent = sell + "%";
+
+  const latest = closes.at(-1);
+  const symbol = $("symbol").value;
+
+  const decimals = latest >= 100 ? 2 :
+    symbol.toLowerCase().includes("jpy") ? 3 : 5;
+
+  $("price").textContent = latest.toFixed(decimals);
+
+  $("emaTrend").textContent =
+    fast > slow ? "BULLISH ↑" : fast < slow ? "BEARISH ↓" : "FLAT";
+
+  $("rsiVal").textContent = rsi.toFixed(1);
+
+  $("reason").textContent =
+    `EMA20 ${fast > slow ? "above" : fast < slow ? "below" : "equal to"} EMA50 | ` +
+    `RSI: ${rsi.toFixed(1)} | ` +
+    `Last candle: ${closes.at(-1) >= closes.at(-2) ? "Bullish" : "Bearish"}`;
+
+  updateTicketPreview();
+}
+
+function drawChart(candles) {
+  const canvas = $("miniChart");
+  const wrap = $("chartWrapper");
+
+  if (!canvas || !wrap) return;
+
+  const width = wrap.clientWidth;
+  const height = wrap.clientHeight;
+  const dpr = window.devicePixelRatio || 1;
+
+  if (!width || !height) return;
+
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  if (!candles || !candles.length) {
+    ctx.fillStyle = "#777";
+    ctx.textAlign = "center";
+    ctx.font = "12px Arial";
+    ctx.fillText("Analyse a market to display candles", width / 2, height / 2);
+    return;
+  }
+
+  const view = candles.slice(-60);
+  const closes = candles.map(c => Number(c.close));
+  const e20 = emaSeries(closes, 20).slice(-view.length);
+  const e50 = emaSeries(closes, 50).slice(-view.length);
+
+  let min = Infinity;
+  let max = -Infinity;
+
+  view.forEach((c, i) => {
+    min = Math.min(min, Number(c.low), e20[i], e50[i]);
+    max = Math.max(max, Number(c.high), e20[i], e50[i]);
+  });
+
+  const padding = (max - min) * 0.1 || 1;
+  min -= padding;
+  max += padding;
+
+  const left = 5;
+  const top = 8;
+  const chartW = width - 10;
+  const chartH = height - 20;
+  const range = max - min || 1;
+
+  const y = value =>
+    top + ((max - value) / range) * chartH;
+
+  ctx.strokeStyle = "#252525";
+
+  for (let i = 0; i <= 3; i++) {
+    const gy = top + chartH * i / 3;
+    ctx.beginPath();
+    ctx.moveTo(left, gy);
+    ctx.lineTo(width - 5, gy);
+    ctx.stroke();
+  }
+
+  const step = chartW / view.length;
+  const bodyW = Math.max(2, step * 0.6);
+
+  view.forEach((c, i) => {
+    const open = Number(c.open);
+    const high = Number(c.high);
+    const low = Number(c.low);
+    const close = Number(c.close);
+
+    const x = left + i * step + step / 2;
+    const colour = close >= open ? "#42df91" : "#ff6565";
+
+    ctx.strokeStyle = colour;
+    ctx.fillStyle = colour;
+
+    ctx.beginPath();
+    ctx.moveTo(x, y(high));
+    ctx.lineTo(x, y(low));
+    ctx.stroke();
+
+    const topBody = y(Math.max(open, close));
+    const bottomBody = y(Math.min(open, close));
+
+    ctx.fillRect(
+      x - bodyW / 2,
+      topBody,
+      bodyW,
+      Math.max(1.5, bottomBody - topBody)
+    );
+  });
+
+  function drawLine(values, colour) {
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+
+    values.forEach((value, i) => {
+      const x = left + i * step + step / 2;
+
+      if (i === 0) ctx.moveTo(x, y(value));
+      else ctx.lineTo(x, y(value));
+    });
+
+    ctx.stroke();
+  }
+
+  drawLine(e50, "#38bdf8");
+  drawLine(e20, "#e8b83e");
+}
+
+function toggleAutoRefresh() {
+  stopAutoRefresh();
+
+  if (!$("autoRefreshToggle").checked) return;
+
+  autoRefreshTimer = setInterval(() => {
+    if (
+      socket &&
+      socket.readyState === WebSocket.OPEN &&
+      $("symbol").value &&
+      pendingRequest === null
+    ) {
+      analyse();
+    }
+  }, 15000);
+}
+
+function loadSavedAppId() {
+  try {
+    const saved = localStorage.getItem("blesser_gold_appid");
+
+    if (saved && /^\d+$/.test(saved)) {
+      $("appid").value = saved;
+    }
+  } catch (e) {}
+}
+
+window.addEventListener("resize", () => {
+  drawChart(lastCandles);
+});
+
+$("timeframe").addEventListener("change", () => {
+  if (lastCandles.length) analyse();
+});
+
+buildCategories();
+loadSavedAppId();
+renderInstruments();
+renderSelected();
+drawChart([]);
